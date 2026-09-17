@@ -1321,15 +1321,23 @@ second daemon, and a dashboard that shows one pair beside the Remote Desktop fac
 other in the same place.
 
 **`sshClients`** (agent 0.33.0) is which SSH clients the device can OPEN on its own machine, from
-the closed vocabulary `putty`, `winscp`, `ssh`, `sftp`, always in that order. It is the fact
-beside `ssh_launch` (§5), and unlike every other SSH member here it describes the machine somebody
-is SITTING AT rather than a machine they are reaching — a service reads it for the device its
-dashboard is being read on (§11.1) and offers those buttons and no others.
+the closed vocabulary `putty`, `winscp`, `ssh`, `sftp`, `vscode`, always in that order. It is the
+fact beside `ssh_launch` (§5), and unlike every other SSH member here it describes the machine
+somebody is SITTING AT rather than a machine they are reaching — a service reads it for the device
+its dashboard is being read on (§11.1) and offers those buttons and no others.
 
 A client is listed when it is installed AND openable, which is one question rather than two: a
 command-line client needs a window put round it, and a machine with no terminal emulator to open
 one in is a machine where pressing the button could only answer `not_installed`. `putty` and
 `winscp` are Windows programs and are never listed elsewhere.
+
+**`vscode`** (agent 0.36.0) is Visual Studio Code opened on the TARGET through its own remote-SSH
+extension, and it is listed only where BOTH the editor and that extension are present: the editor
+alone cannot open a machine over SSH, so a device that listed it on the program's presence would
+be offering a button that opens a local window and connects to nothing. It is the one word here a
+service cannot fall back from — the others each have a command line a person can be handed
+instead, and this client's whole mechanism is an argument inside the program — so a service that
+does not see the word MUST leave the choice out rather than offer it disabled.
 
 **An empty array is a FINDING and an absent member is not.** `[]` means the device looked and this
 machine has no SSH client; the member missing means it could not look — a device with no launcher,
@@ -1390,17 +1398,26 @@ vocabulary is listed in: a person's shell outranks a background copy.
 
 **`activeSessionProgram`** (string, agent 0.21.0) names the program moving the bytes, and is
 sent beside `activeSessionKind: "ssh-transfer"` and nothing else: exactly one of `sftp` (the
-sftp subsystem, which is what an sshfs mount runs on this side of the link), `scp`, `rsync` and
-`git` (any of the git servers a fetch or a push runs), so a dashboard can say "rsync over SSH"
-where it could only say "file transfer over SSH". It is positive-or-absent, the rule every
-name in this document follows: a device sends it only for a program in the four, so a port
-forward, an `exec` request running something else, and a transfer whose program the device
+sftp subsystem, which is what an sshfs mount runs on this side of the link), `scp`, `rsync`,
+`git` (any of the git servers a fetch or a push runs) and `vscode`, so a dashboard can say
+"rsync over SSH" where it could only say "file transfer over SSH". It is positive-or-absent, the
+rule every name in this document follows: a device sends it only for a program in the set, so a
+port forward, an `exec` request running something else, and a transfer whose program the device
 cannot see send no member at all — and a service MUST read the absence as "a file transfer,
-program unnamed" rather than as a fifth value or an error. A device MUST omit it beside every
-other kind, beside `activeSession: false` and beside an absent `activeSession`, for the reason
-`activeSessionKind` is omitted there: a program named for a session the same frame says is not
+program unnamed" rather than as a further value or an error. A device MUST omit it beside
+every other kind, beside `activeSession: false` and beside an absent `activeSession`, for the
+reason `activeSessionKind` is omitted there: a program named for a session the same frame says is not
 running is a sentence about nothing. Where more than one transfer is active it names the one
 whose activity is most recent, which is the session the kind is speaking about.
+
+**`vscode`** (agent 0.36.0) is the one word in that set which names no transfer. Visual Studio
+Code's remote server runs on an exec channel with no terminal, which is what `ssh-transfer`
+means on this wire, so it arrives under that kind and would otherwise be reported as a file
+transfer — which is not what the person is looking at. A service that renders the program name
+MUST spell this one as the product ("VS Code over SSH") and MUST NOT call it a transfer; a
+service that predates the word drops it and keeps the wording it already had. The hold is the
+kind's own and is unchanged: the machine is held while the session is ACTIVE and sleeps ten
+minutes after the last activity, an idle editor window included.
 
 **`remoteIdle`** (boolean, agent 0.19.0) is the other half of that rule made visible: `true`
 when a remote SSH session is present but idle under the rule above. It is sent only when true
@@ -2949,21 +2966,28 @@ run this while a mint or an alias is running on the same machine, and answers th
   "host": "192.168.4.41", "port": 22 }
 ```
 
+```json
+{ "t": "ssh_launch", "id": "…", "client": "vscode", "user": "phil",
+  "host": "192.168.4.41", "port": 22, "folder": "/home/phil" }
+```
+
 Asks the device to OPEN an SSH client on ITS OWN machine, in the session of whoever is signed in
 there, against the machine the frame names. Answers `ssh_launch_result` (§4) after the launch.
 Only sent to devices advertising `sshlaunch`, and in practice only to the device a service knows
 its dashboard is being read on (§11.1) — a client opened on a machine nobody is looking at is a
 window nobody sees.
 
-Every field is REQUIRED. `client` is one of `putty`, `winscp`, `ssh`, `sftp`; `user` is the
-account on the TARGET machine; `host` is the target's address or name; `port` is its SSH port.
+Five fields are REQUIRED and one is optional. `client` is one of `putty`, `winscp`, `ssh`,
+`sftp`, `vscode`; `user` is the account on the TARGET machine; `host` is the target's address or
+name; `port` is its SSH port. `folder` is an absolute path on the TARGET, sent only beside
+`client: "vscode"`.
 
 **A device MUST validate every field before it resolves or builds anything, and MUST refuse the
 whole frame — `reason: "refused"`, nothing launched — where any of them fails.** These fields
 become the arguments of a program that runs on somebody's desktop, so the rules are narrower than
 what an SSH client would itself accept:
 
-- **`client`** is one of the four words. Anything else is refused; there is no default.
+- **`client`** is one of the five words. Anything else is refused; there is no default.
 - **`user`** matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`. The shapes this excludes are the ones
   that change what the command MEANS rather than who it names: an `@` that would move the host, a
   leading `-` that a client reads as a flag, and every space, quote and shell metacharacter.
@@ -2973,6 +2997,15 @@ what an SSH client would itself accept:
   of at most 253 characters. A name beginning with a hyphen is refused: it would reach the client
   as a flag rather than as a machine.
 - **`port`** is 1–65535.
+- **`folder`** is OPTIONAL, at most 512 bytes, carries no control character, and is an ABSOLUTE
+  path in the target's own spelling: `/home/phil`, `/Users/phil`, `C:\Users\phil`. Absoluteness
+  is the whole rule and it carries two things at once — a relative path would resolve against
+  whatever directory the remote server happened to start in, which is a different folder on every
+  machine, and a leading `-` is what a client reads as a flag, which an absolute path cannot begin
+  with. Backslashes and spaces ARE admitted, unlike in `user` and `host`: `C:\Users\John Smith`
+  is an ordinary Windows home and the argv is an array with no shell in it. A device MUST refuse a
+  `folder` sent beside any client but `vscode` rather than ignoring it — the field names a window's
+  contents, and a caller that sent one meant something by it.
 
 A field outside its rule is refused whole and NEVER trimmed to fit: a trimmed account or a
 truncated address is a different account or a different machine, and opening a session to one of
@@ -3007,6 +3040,12 @@ handed over depends on what the client can read:
 - **PuTTY and WinSCP are given the pieces and the `.ppk` twin**, because they read no config file.
   The port passed is the BLOCK's where it sets one, so the two halves of one press cannot reach
   different ports.
+- **`vscode` is given the alias too**, as the remote of its own extension — the block carries the
+  address, the account, the port and the identity, and there is nowhere else in this client's
+  argument for any of them. Where the device holds no block it falls back to `user@host`, and the
+  port then rides nowhere: an alias is the only way this client takes one. A `folder` the frame
+  carries is opened in that remote window; without one the window opens on whatever the client
+  opens unasked, and a device MUST NOT invent a path.
 
 A device MUST NOT refuse a launch over any of this. No block, no key it can convert, a block an
 earlier one would half-override — every one of them falls back to the argv it would have built
@@ -3854,6 +3893,7 @@ protocol and is the fastest way to test a relay implementation with no hardware.
 
 | Version | Date | Change |
 |---|---|---|
+| 2 | 2026-09-17 | **The editor is a client a launch can open, and the machine says when one is holding it awake.** No new frame and no new capability: one word joins `sshClients` and `ssh_launch`'s client list, one word joins `activeSessionProgram`, and `ssh_launch` gains one optional field. `vscode` is Visual Studio Code opened on the target through its own remote-SSH extension, and a device lists it only where BOTH the editor and that extension are present — the editor alone opens a local window and connects to nothing, which is a button that could only disappoint. It is the one client in the list a service cannot fall back from: the other four each have a command line a person can be handed instead, and this one's whole mechanism is an argument inside the program, so a service that does not see the word leaves the choice out rather than offering it disabled. The optional `folder` is an absolute path on the TARGET, at most 512 bytes, free of control characters, sent beside this client and refused beside every other — absoluteness is the whole rule and carries two things at once: a relative path resolves against whatever directory the remote server started in, and a leading `-` is what a client reads as a flag. Backslashes and spaces are admitted where `user` and `host` refuse them, because `C:\Users\John Smith` is an ordinary Windows home and the argv is an array with no shell in it. On the other side of the link the same session arrives as `activeSessionKind: "ssh-transfer"` with `activeSessionProgram: "vscode"` — the remote server runs on an exec channel with no terminal, which is what that kind means here — and a service MUST spell it as the product and MUST NOT call it a file transfer, which is not what the person is looking at. The hold is that kind's own and is unchanged: held while active, asleep ten minutes after the last activity, an idle editor window included. Additive under §10: `v` stays 2, and a service that predates either word drops it and keeps what it already rendered. |
 | 2 | 2026-09-12 | **A socket that predates the wake is not evidence that the host has signed in, and a resume must say the fact again.** No new frame, no new member and no new capability: two rules join `connect.crdHost` in §4, both of them about what a machine may claim in the minute after it wakes. An operating system does not tear its sockets down when it suspends, so a device that reads its socket tables at a resume still sees the signalling channel the host held BEFORE the sleep — and a device that counts it answers `signedIn: true` the instant the machine wakes, which unblocks a hand-off to a web client that lists the machine offline until somebody reloads: the very failure this member was added to prevent. So the evidence is now a socket opened SINCE THE LAST RESUME, with a bounded grace (ours sixty seconds) after which a surviving socket counts again, so a nap shorter than the channel's idle timeout does not report a signed-in host as signed out; a device that has only just started has no such instant and MUST NOT invent one, because a restart is not a wake and a device that treated it as one would report a host signed in hours ago as signed out for the length of its grace. How a device tells one socket from another is its own business; ours reads the creation timestamp where the platform records one and the socket's kernel identity where it does not. The second rule is the one a service depends on: since an absent member means "keep what you hold", a machine that wakes changed is described by its pre-sleep reading until something replaces it, so a device MUST re-read and re-report `crdHost` after a resume on its first readable reading — whatever it says, agreement included — on the first frame that can carry it, and a service MUST NOT treat a value it held across a sleep as current. The same rule reaches `wakeSource`, which is read once per wake and has no cadence to heal it: a device SHOULD let the first frame after a resume wait for that reading rather than send the block without the member, since an omitted `wakeSource` leaves a service holding the previous wake's answer until its next sample. Additive under §10: `v` stays 2, nothing on the wire changes shape, and a service that never expected the member reads its absence exactly as it always did. |
 | 2 | 2026-09-11 | **Two capabilities a device already advertises are written down: what its SSH daemon accepts, and taking a minted key back off the machine that made it.** No new behaviour on the wire — `sshpassword` (agent 0.29.0) and `sshforget` (agent 0.30.0) join the capability table with the frames they gate, and both are additive under §10. `sshpassword` gates `ssh_password_signin` -> `ssh_password_signin_result`, the way back from a set-up whose `auth` step switched password sign-in off: `on` is required with no default, `on: true` puts back the value the device RECORDED finding and REMOVES a directive the file never named so the daemon's own default applies again, and key sign-in is never touched in either direction. A device restores a setting it changed and never one it merely found, which is why the record outlives the process and why a machine whose owner switched passwords off answers `not_ours`; switching them off is refused with `no_key` on a machine that authorises none, the property that puts `auth` last. The reply carries `password_auth` RE-READ from the daemon's own effective configuration, and two additive `connect` members carry the same story between presses: `sshPasswordAuth`, read through the daemon rather than from sshd_config's text because an `Include`, a drop-in or a `Match` block makes a file reader answer a different question — and taking in the keyboard-interactive directive as well, which with `UsePAM yes` takes a password on a Mac whose file says it does not — and `sshPasswordsTurnedOffByUs`, which says the record exists. Both are positive-or-absent and an absent `sshPasswordAuth` MUST NOT be rendered as "passwords are off". `sshforget` gates `ssh_key_forget` -> `ssh_key_forget_result`, the mint's inverse: a revoke removes one line from the TARGET's authorized_keys and leaves the private half in the profile it was minted into under an alias that now fails for a reason nothing on screen explains, so the machine that MADE the key takes it back out. The frame carries `fingerprint` and `user` and NO path — the device derives the path as the mint derived it, and a field naming a file would aim a privileged unlink inside somebody's home directory at something nobody checked — and the device compares the fingerprint against what is actually at that path, answering `not_that_key` with the `path` and touching nothing where they differ. The account is resolved from the account database rather than from a session, because the person may be anywhere by then, and an account the machine does not know is `no_such_user`. `outcome` is `forgotten` or `already`, `already` is a success, and `removed` (`key`, `public`, `alias`) is `[]` rather than null and rides a refusal too, because a forget that removed the key and then could not rewrite the config file has still changed the machine. |
 | 2 | 2026-09-13 | **A launched client uses the key the machine it opens on already holds, and its window survives a failure.** No new frames, no new members, no capability: three rules written into `ssh_key_mint` and `ssh_launch`, all of them about a press that opened a client and could not sign in. `ssh_launch` used to hand every client a bare `user@host`. OpenSSH then offers only its default identities — `id_rsa`, `id_ecdsa`, `id_ecdsa_sk`, `id_ed25519`, `id_ed25519_sk`, `id_dsa` — and a minted key is deliberately named none of them, so it was never offered; PuTTY reads neither `ssh_config` nor an `openssh-key-v1` container, so it had nothing to offer at all. On a target whose `ssh_setup` had switched password sign-in off, that is a refusal with the right key sitting in the profile of the person pressing the button. So a device now looks in the CONSOLE USER's own `~/.ssh/config` — read-only, the account the launch will run as — for a `Host` block naming this target and this account with an `IdentityFile`, and opens the client WITH it: an OpenSSH client gets the ALIAS alone, because the block carries the address, the account, the port, the identity and `IdentitiesOnly` where `-i` would carry one of five and disagree about the rest, and because the alias is also the line a caller prints for people to type. PuTTY and WinSCP read no config file, so they get the pieces and the key, on the BLOCK's port where it sets one so the two halves of one press cannot reach different ports. Nothing is refused over any of it — no block, no convertible key, a block an earlier one would half-override — because the person may hold a key in an agent or a password, and a launch that insisted would refuse a connection that works. The key PuTTY and WinSCP are given is the second thing written down: a device that can open either MUST write every minted key a second time as `<keyfile>.ppk` beside it, DERIVED from the same 32 bytes with the same comment and the same access, on the pass that creates a key and on a pass that finds one already there — so a machine whose key predates the writer gains one without minting a second key — and its failure is not the mint's, so a good key is never refused over it. `ssh_key_forget` takes it with the key, under the same fingerprint comparison as the other files, and `removed` gains `ppk` beside `key`, `public` and `alias`, with the two copies of the credential named first. The third rule is the window, and it is every platform's rather than one: a console created for a process dies with it and a terminal emulator opened to run one command closes when that command exits, so a client that fails takes its own message off the screen before anybody can read it, and a device MUST keep that window there with the client's name and status until the person closes it. Additive under §10: `v` stays 2, `removed` was already a closed vocabulary a caller reads rather than switches on, and a service that renders an unknown word as itself is unaffected. |
