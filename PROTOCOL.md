@@ -1293,10 +1293,11 @@ A software device — one that runs ON a machine rather than beside it — also 
 **`connect`** block: the facts an owner needs to reach the machine from outside (its bare
 `user`, the addresses worth typing, whether Remote Desktop is on and listening, whether an SSH
 daemon is listening and on which port, the remote-desktop tools installed under `remoteTools`
-— a closed vocabulary: `chrome-remote-desktop`, `anydesk`, `parsec`, `rustdesk`, `teamviewer`
-— whether the Chrome Remote Desktop host is running and signed in under `crdHost`, and the
-wake-readiness members §5 `wake_prepare` describes). Its members are camelCase, and
-every one is optional under `machine`'s rule: an absent member means the device could not
+— a closed vocabulary: `chrome-remote-desktop`, `anydesk`, `parsec`, `rustdesk`, `teamviewer`,
+`sunshine` — whether the Chrome Remote Desktop host is running and signed in under `crdHost`,
+whether each remote-desktop host on the machine is running and ready to take a connection under
+`hosts`, and the wake-readiness members §5 `wake_prepare` describes). Its members are camelCase,
+and every one is optional under `machine`'s rule: an absent member means the device could not
 read the fact, never a guess.
 
 **`addresses`** is ordered too, and a device MUST order it: an overlay address in the CGNAT
@@ -1366,13 +1367,13 @@ fired. Since agent 0.16.2 it covers every tool the device can see a live connect
 gains a companion:
 
 **`activeSessionKind`** names which — exactly one of `rdp`, `claude-code`, `ssh`,
-`ssh-transfer`, `chrome-remote-desktop`, `anydesk`, `parsec`, `rustdesk`, `teamviewer`: Remote
-Desktop, a Claude Code remote-control session, an SSH shell, a file transfer over SSH, then the
-`remoteTools` vocabulary verbatim. `claude-code` (agent 0.17.0) is not a connection to the
-machine but a process running on it — the `claude remote-control` CLI, driven from a phone —
-which holds no power request of its own, so a device that reports it SHOULD hold the machine
-awake itself for as long as the process runs (ours stakes a ten-minute `hold_awake` floor and
-renews it). It is sent when, and only when, `activeSession` is `true`; a device MUST
+`ssh-transfer`, `chrome-remote-desktop`, `anydesk`, `parsec`, `rustdesk`, `teamviewer`,
+`sunshine`: Remote Desktop, a Claude Code remote-control session, an SSH shell, a file transfer
+over SSH, then the `remoteTools` vocabulary verbatim. `claude-code` (agent 0.17.0) is not a
+connection to the machine but a process running on it — the `claude remote-control` CLI, driven
+from a phone — which holds no power request of its own, so a device that reports it SHOULD hold
+the machine awake itself for as long as the process runs (ours stakes a ten-minute `hold_awake`
+floor and renews it). It is sent when, and only when, `activeSession` is `true`; a device MUST
 omit it beside `false` or an absent `activeSession`, and a caller MUST NOT infer a session from
 a kind alone. The vocabulary is closed for the reason every enum in this document is — a
 service renders what it can name — and a device that can see a session it has no name in this
@@ -1640,6 +1641,88 @@ resume forces, where a device reconnects, or a `report`, or both — and a devic
 not ready when that frame goes out SHOULD take one for the frame rather than send the block
 without the member. A service MUST NOT treat the value it held across a machine's sleep as current
 for that machine.
+
+Additive under §10: `v` stays 2, and a service that never expected the member reads its absence
+exactly as it always did.
+
+**`hosts`** (object, agent 0.36.0) asks `crdHost`'s question of every remote-desktop host on the
+machine at once: is that host's service running, can it take a connection right now, and when did
+it first become able to?
+
+```json
+"hosts": {
+  "rdp": { "service": "running", "ready": true, "since": 1757600000 },
+  "chrome-remote-desktop": { "service": "running", "ready": false },
+  "teamviewer": { "service": "running" }
+}
+```
+
+It exists because the gap `crdHost` closes is not Chrome Remote Desktop's alone. A machine that
+has just come up is connected, and its device has said so, seconds before Windows' own Remote
+Desktop server has bound its port or a streaming host has started listening — so a hand-off that
+fires on the connection alone opens a client that is refused, on a machine that is working
+perfectly. A service SHOULD wait for the positive fact about the host it is handing over to,
+rather than for a timer, because a timer is a guess about somebody else's machine.
+
+**The keys** are a closed vocabulary: `rdp`, `chrome-remote-desktop`, `sunshine`, `anydesk`,
+`parsec`, `rustdesk`, `teamviewer` — the `remoteTools` vocabulary plus `rdp`, which is Windows'
+own Remote Desktop server and so is never an installed tool. A device MUST NOT send a key outside
+it, a service MUST drop one, and a device sends only the words it has a reading for: an absent key
+is "could not read", exactly as an absent member is.
+
+**`service`** is `crdHost`'s closed three, with its meanings unchanged. `running`: the host's
+service is up, so there is something for the second question to be about. `stopped`: it is
+installed on this machine and is not running. `absent`: it is not installed — a FINDING, and the
+one a dashboard writes "this machine has no Sunshine" from.
+
+**`ready`** is whether that host can take a connection NOW: a listener bound on the port the host
+serves, or for `chrome-remote-desktop` the sign-in `crdHost` reports. It rides beside `service`
+wherever the device has a deterministic LOCAL signal for it, `false` included, because a service
+that has started and is not yet accepting is exactly the state a wait is for.
+
+It is OPTIONAL, and its absence means the device could not establish it — never "not ready". Four
+of the words send `service` alone for a reason that will not change: `anydesk`, `parsec`,
+`rustdesk` and `teamviewer` connect OUT to their makers' rendezvous services, so whether one of
+them is reachable is the vendor's fact and not the machine's, and nothing the device can read
+locally answers it. A service MUST NOT render a missing `ready` as a negative, and SHOULD NOT wait
+on a host whose readiness is unknown: that wait has nothing that could end it, and the person is
+left looking at a spinner until it times out.
+
+**`since`** is unix seconds of the reading that first saw `ready` turn true after a false or an
+unknown one, and it stands unchanged for as long as the host stays ready — `crdHost.since`'s rule
+exactly. It is omitted beside `ready: false` and beside an absent `ready`, where there is no moment
+to name. It is what tells one readiness from the next, and it is what lets a service refuse a
+reading that dates itself before the press it is answering.
+
+**Each entry is whole or nothing.** A `service` a device cannot read means no entry for that word,
+and an entry whose members do not fit their rules is one a service drops — but only that entry:
+the member is a reading per host, and a malformed `sunshine` is no reason to throw away a good `rdp`
+beside it. An absent `hosts` is the block's standing rule, "could not read", and never "no hosts".
+
+**`crdHost` keeps riding beside it, and the two MUST NOT disagree.** A device that reads the Chrome
+Remote Desktop host SHOULD send both, the map's `chrome-remote-desktop` entry mirroring `crdHost`
+with `ready` = `signedIn` and the same `since`, because a service may read either: this member is
+additive and every service written before it reads the older one. `hosts` deprecates nothing.
+
+**A reading does not survive the socket it arrived on**, and this is `crdHost`'s rule extended to
+the whole map. A listener read before a sleep is the same ghost as a sign-in read before one: an
+operating system does not tear its sockets down when it suspends, the machine's tables still
+describe the session that ended, and a service that believes them hands somebody over to a host
+that is not there. So a device MUST judge socket evidence against the last RESUME (`crdHost`'s
+arrangement, including its bounded grace) and MUST re-read `hosts` after a resume and re-report it
+on the first frame that can carry it, whatever the reading says — agreement is not silence here,
+it is this machine saying the fact again about the machine it is now. A service MUST NOT treat a
+value it held across a machine's sleep as current. A LISTENER needs no freshness rule of its own:
+a port is bound at the moment it is read or it is not. Our relay drops both `hosts` and `crdHost`
+from the machine's stored facts at every hello for the same reason, so what a dashboard reads
+between a reconnect and the next reading is an absence rather than a ghost.
+
+**The cadence** is the other half, and it is what makes the fact worth waiting on. A device SHOULD
+read the map once before its first frame; then every five seconds while ANY word is `running` with
+`ready` false, for at most ten minutes measured from the start and from every resume; then once a
+minute for as long as the device runs. It MUST send a `report` on every change of any word's
+`service` or `ready`, which is what lets a service WAIT on the fact instead of polling for it; a
+change of `since` alone is not a change, because `since` moves only when `ready` turns true.
 
 Additive under §10: `v` stays 2, and a service that never expected the member reads its absence
 exactly as it always did.
@@ -3893,6 +3976,7 @@ protocol and is the fastest way to test a relay implementation with no hardware.
 
 | Version | Date | Change |
 |---|---|---|
+| 2 | 2026-09-17 | **The machine says which of its remote-desktop hosts is ready to take a connection, so a hand-off can wait for the one it is handing over to.** No new frame and no new capability: one additive `connect` member, `hosts`, a map from a closed set of host words to `{ service, ready?, since? }` — and one word, `sunshine`, joins `remoteTools` and `activeSessionKind`. It is `crdHost` asked of every host, because the gap `crdHost` closes is not Chrome Remote Desktop's alone: a machine that has just come up is connected, and its device has said so, SECONDS BEFORE Windows' own Remote Desktop server has bound its port or a streaming host has started listening, and a hand-off that fires on the connection alone opens a client that is refused on a machine working perfectly. The keys are `rdp` (Windows' own server, which is never an installed tool and so never appears in `remoteTools`) plus the `remoteTools` vocabulary; `service` is `crdHost`'s closed three with its meanings unchanged, `absent` still the positive finding that nothing is installed. `ready` is whether the host can take a connection NOW — a listener bound on the port it serves, or the sign-in for Chrome Remote Desktop — and it is OPTIONAL, which is the member's one subtle rule: four of the words (`anydesk`, `parsec`, `rustdesk`, `teamviewer`) reach their makers' rendezvous services, so whether one of them is reachable is the VENDOR's fact and nothing the device can read locally answers it, and those send `service` alone. A service MUST NOT render a missing `ready` as a negative and SHOULD NOT wait on a host whose readiness is unknown, because that wait has nothing that could end it. `since` dates the reading that first saw `ready` turn true, `crdHost.since`'s rule exactly, and is what lets a service refuse a reading that dates itself before the press it is answering. Each entry is kept whole or dropped alone, so a malformed entry costs only its own host. `crdHost` KEEPS RIDING and is deprecated by nothing: the map's `chrome-remote-desktop` entry mirrors it with `ready` = `signedIn` and the same `since`, the two MUST NOT disagree, and every service written before this member goes on reading the older one. The freshness and cadence rules are `crdHost`'s, extended: socket evidence is judged against the last resume with its bounded grace (a listener needs no such rule — a port is bound at the moment it is read or it is not), the map is re-read and re-reported after a resume on the first frame that can carry it, a service MUST NOT treat a value held across a sleep as current, the fast five-second poll runs while ANY word is `running` with `ready` false inside the ten-minute window, and a `report` goes on every change of any word's `service` or `ready`. Additive under §10: `v` stays 2, and a service that never expected the member reads its absence exactly as it always did. |
 | 2 | 2026-09-17 | **The editor is a client a launch can open, and the machine says when one is holding it awake.** No new frame and no new capability: one word joins `sshClients` and `ssh_launch`'s client list, one word joins `activeSessionProgram`, and `ssh_launch` gains one optional field. `vscode` is Visual Studio Code opened on the target through its own remote-SSH extension, and a device lists it only where BOTH the editor and that extension are present — the editor alone opens a local window and connects to nothing, which is a button that could only disappoint. It is the one client in the list a service cannot fall back from: the other four each have a command line a person can be handed instead, and this one's whole mechanism is an argument inside the program, so a service that does not see the word leaves the choice out rather than offering it disabled. The optional `folder` is an absolute path on the TARGET, at most 512 bytes, free of control characters, sent beside this client and refused beside every other — absoluteness is the whole rule and carries two things at once: a relative path resolves against whatever directory the remote server started in, and a leading `-` is what a client reads as a flag. Backslashes and spaces are admitted where `user` and `host` refuse them, because `C:\Users\John Smith` is an ordinary Windows home and the argv is an array with no shell in it. On the other side of the link the same session arrives as `activeSessionKind: "ssh-transfer"` with `activeSessionProgram: "vscode"` — the remote server runs on an exec channel with no terminal, which is what that kind means here — and a service MUST spell it as the product and MUST NOT call it a file transfer, which is not what the person is looking at. The hold is that kind's own and is unchanged: held while active, asleep ten minutes after the last activity, an idle editor window included. Additive under §10: `v` stays 2, and a service that predates either word drops it and keeps what it already rendered. |
 | 2 | 2026-09-12 | **A socket that predates the wake is not evidence that the host has signed in, and a resume must say the fact again.** No new frame, no new member and no new capability: two rules join `connect.crdHost` in §4, both of them about what a machine may claim in the minute after it wakes. An operating system does not tear its sockets down when it suspends, so a device that reads its socket tables at a resume still sees the signalling channel the host held BEFORE the sleep — and a device that counts it answers `signedIn: true` the instant the machine wakes, which unblocks a hand-off to a web client that lists the machine offline until somebody reloads: the very failure this member was added to prevent. So the evidence is now a socket opened SINCE THE LAST RESUME, with a bounded grace (ours sixty seconds) after which a surviving socket counts again, so a nap shorter than the channel's idle timeout does not report a signed-in host as signed out; a device that has only just started has no such instant and MUST NOT invent one, because a restart is not a wake and a device that treated it as one would report a host signed in hours ago as signed out for the length of its grace. How a device tells one socket from another is its own business; ours reads the creation timestamp where the platform records one and the socket's kernel identity where it does not. The second rule is the one a service depends on: since an absent member means "keep what you hold", a machine that wakes changed is described by its pre-sleep reading until something replaces it, so a device MUST re-read and re-report `crdHost` after a resume on its first readable reading — whatever it says, agreement included — on the first frame that can carry it, and a service MUST NOT treat a value it held across a sleep as current. The same rule reaches `wakeSource`, which is read once per wake and has no cadence to heal it: a device SHOULD let the first frame after a resume wait for that reading rather than send the block without the member, since an omitted `wakeSource` leaves a service holding the previous wake's answer until its next sample. Additive under §10: `v` stays 2, nothing on the wire changes shape, and a service that never expected the member reads its absence exactly as it always did. |
 | 2 | 2026-09-11 | **Two capabilities a device already advertises are written down: what its SSH daemon accepts, and taking a minted key back off the machine that made it.** No new behaviour on the wire — `sshpassword` (agent 0.29.0) and `sshforget` (agent 0.30.0) join the capability table with the frames they gate, and both are additive under §10. `sshpassword` gates `ssh_password_signin` -> `ssh_password_signin_result`, the way back from a set-up whose `auth` step switched password sign-in off: `on` is required with no default, `on: true` puts back the value the device RECORDED finding and REMOVES a directive the file never named so the daemon's own default applies again, and key sign-in is never touched in either direction. A device restores a setting it changed and never one it merely found, which is why the record outlives the process and why a machine whose owner switched passwords off answers `not_ours`; switching them off is refused with `no_key` on a machine that authorises none, the property that puts `auth` last. The reply carries `password_auth` RE-READ from the daemon's own effective configuration, and two additive `connect` members carry the same story between presses: `sshPasswordAuth`, read through the daemon rather than from sshd_config's text because an `Include`, a drop-in or a `Match` block makes a file reader answer a different question — and taking in the keyboard-interactive directive as well, which with `UsePAM yes` takes a password on a Mac whose file says it does not — and `sshPasswordsTurnedOffByUs`, which says the record exists. Both are positive-or-absent and an absent `sshPasswordAuth` MUST NOT be rendered as "passwords are off". `sshforget` gates `ssh_key_forget` -> `ssh_key_forget_result`, the mint's inverse: a revoke removes one line from the TARGET's authorized_keys and leaves the private half in the profile it was minted into under an alias that now fails for a reason nothing on screen explains, so the machine that MADE the key takes it back out. The frame carries `fingerprint` and `user` and NO path — the device derives the path as the mint derived it, and a field naming a file would aim a privileged unlink inside somebody's home directory at something nobody checked — and the device compares the fingerprint against what is actually at that path, answering `not_that_key` with the `path` and touching nothing where they differ. The account is resolved from the account database rather than from a session, because the person may be anywhere by then, and an account the machine does not know is `no_such_user`. `outcome` is `forgotten` or `already`, `already` is a success, and `removed` (`key`, `public`, `alias`) is `[]` rather than null and rides a refusal too, because a forget that removed the key and then could not rewrite the config file has still changed the machine. |
