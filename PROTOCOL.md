@@ -2289,7 +2289,8 @@ renders from them.
   "server": "roosterwake-relay/1.0",
   "now": 1785283200,
   "features": ["wake", "status"],
-  "meter_end": "sleep"
+  "meter_end": "sleep",
+  "rekey": 1
 }
 ```
 
@@ -2316,6 +2317,15 @@ startup — which may expire before any other frame arrives — obeys the servic
 The same value is sent on every `hold_awake` and pushed as its own frame whenever it changes;
 absence here means the service has said nothing, and a device that has never been told does
 nothing at expiry.
+
+`rekey` is optional and says this relay takes the `rekey` frame (§4) from this device: `1` when it
+does, absent otherwise. A device MUST NOT send `rekey` on a connection whose `hello_ack` did not
+carry it; ours reads `1` or `true` as yes. It is a member of its own rather than an entry in
+`features`, because `features` echoes capabilities a relay does not gate, and a relay that
+predates the frame could otherwise announce it back. **A relay offers it only to an agent**: the
+board the device's record held before this connection and the board this connection is held to
+(§4 `hello`) must both be an agent's, so a `hello` naming an agent's board cannot get a dongle's
+token rotated.
 
 Rejection: `{ "t": "hello_ack", "ok": false, "err": "auth" }` followed by close `1008`.
 
@@ -2451,6 +2461,108 @@ plausibly one, or `"internal"`. The token path adds three refusals of its own �
 `not_entitled`, `device_limit` (§6). A device MUST NOT retry a refusal on the same connection; a
 relay that does not implement adoption simply never answers, and the device gives up at the
 end of the connection.
+
+**An agent is never moved to another account by its own `adopt`.** A relay answers
+`{ "t": "adopt_ack", "ok": false, "err": "not_adoptable" }` to an `adopt`, by address or by
+token, that would bind a device another account owns to a different account, when that device
+is an agent — its record holds an agent's board, or this connection's `hello` named one (§4
+`hello`) — or when its record has never declared a board at all, because an owned device not
+known to be a dongle is not moved either. The refusal comes before anything else is decided,
+before a request for an address with no account could be parked for a later sign-up to bind.
+
+The reason is the token. An agent's token is a file on a computer, readable by whatever can read
+that file, so holding it proves nothing about owning the machine; a dongle's reaches flash only
+through physical access, which is why a dongle may still re-bind by this frame. Nothing
+legitimate is lost: reinstalling an agent mints a new device id, which adopts with no owner; the
+address or token an agent offers is erased once acknowledged; and an owner who releases an agent
+leaves it on no account, where any account may adopt it.
+
+The connection stays open after the refusal, and the device goes on serving the account that
+owns it. It treats `not_adoptable` as any other `adopt_ack` refusal: never retried on the same
+connection, offered again on the next. Telling the owner is the service's business and is not on
+the wire; ours writes one entry in the owning account's Activity per agent per hour, naming the
+machine and never the address that asked.
+
+### `rekey_ack`
+
+```json
+{ "t": "rekey_ack", "id": "5e1c0a9b7d3f2468", "ok": true }
+```
+
+```json
+{ "t": "rekey_ack", "id": "5e1c0a9b7d3f2468", "ok": false, "err": "owner_mismatch" }
+```
+
+Answers `rekey` (§4). `id` echoes the frame's `id` when it was 16 lower-case hex characters, and
+is `null` when it was not. There is no `replay` member: a swap answered again is `ok` like the
+first, and nothing on the wire tells the two apart.
+
+**The swap is a compare-and-swap on the token this connection proved.** A relay replaces its
+stored token with `token` only while its record still holds the token this connection's proof
+verified, and from then on proves with the new one. So a holder of a copied token who swapped
+first leaves the genuine device's connection `stale` rather than racing it, and a copy holder
+whose connection proved the old token cannot swap after the genuine device has. A relay decides,
+in this order:
+
+| Step | Answer |
+|---|---|
+| The device is not an agent: the record's board before this connection, or the board this connection is held to, is not an agent's (§4 `hello`) | `unsupported` |
+| `id` is not 16 lower-case hex; `token` is not §2's form; `expect_owner` is present and not a non-blank string of at most 128 characters; `id` is not the first 16 hex of the SHA-256 of `token`'s text; or `token` IS the token this connection proved | `bad_frame` |
+| The record is gone or revoked | `stale`, then close `1008` |
+| The record already holds `token`: the swap landed and its answer was lost | the account check below, when `expect_owner` is present; otherwise `ok`, nothing written |
+| The record holds neither `token` nor the token this connection proved | `stale`, then close `1008` |
+| `expect_owner` is present | the account check below |
+| The device's token was replaced in the last 86 400 seconds | `rate_limited` |
+| Otherwise | the swap, and `ok` |
+
+A second `rekey` on the same connection is answered `bad_frame` without being read, and a failure
+of the relay's own storage is `internal`. A replay is never `rate_limited`: the limit applies to a
+swap, and a replay writes nothing. **One rotation per device per 24 hours**: an agent rotates
+once, and a loop is a defect to cap.
+
+**The account check (`expect_owner`)** is the installer's: our dashboard's Windows update line
+names the account the machine is on, and the agent sends it for as long as the installer's record
+stands. It is decided BEFORE the daily limit and before any write, and identically on the fresh
+and replay branches — whoever moved the record to the offered token may have planted it there, and
+an `ok` would tell the device the installer's check had passed. Addresses compare as addresses,
+case ignored.
+
+| The device's record | Answer |
+|---|---|
+| On an account, the same address as `expect_owner` | the swap goes on: `ok` (a replay: `ok`, nothing written) |
+| On an account, a different address | `owner_mismatch` |
+| On no account, with its own request to join exactly that address waiting because the address has no account yet | `unowned`; nothing is swapped |
+| On no account, any other case | `owner_mismatch` |
+| Any, with no `expect_owner` in the frame | no check: the swap goes on whatever account the device is on |
+
+`owner_mismatch` names no owner, and does not say whether any account holds the device. A device
+on no account with no such request is refused like one on another account: an identity on no
+account may be one whose token another party holds, and joining it to the named account would
+hand that party a machine on it.
+
+What the device does with each answer:
+
+| Answer | The device |
+|---|---|
+| `ok` | Makes the replacement its token; the old one no longer connects. The installer's account is answered, and its record is cleared. |
+| `rate_limited` | Drops the replacement and keeps the current token: the relay answers a replacement it already holds `ok`, never this, so proving with the replacement would only be refused. The account check comes before the limit, so a device that reaches it has passed any check the frame asked for, and the installer's record is cleared. |
+| `unowned` | Keeps its identity AND the replacement: the account is checked before the relay looks at which token it holds, so this answer does not say which one that is. It asks to join the named account with `adopt` (§4 — one per connection), and the installer's record STANDS, so the next connection checks again; it is spent by `ok` or `rate_limited`. |
+| `owner_mismatch` | Sets its identity aside and joins the named account as a NEW device: a fresh `device_id` and token, enrolled on the next connection (§3.2) and adopting the named address. No `bye` `uninstall`: the old registration stays on the account that holds it, for that account to remove. The connection that carried the old identity ends. A device sets at most one identity aside per process run; a later `owner_mismatch` in the same run keeps the identity it has and checks again on the next connection. |
+| `stale` | The relay has closed the connection `1008`; neither of this device's tokens is the record's any more, and the device needs enrolling again. |
+| `bad_frame`, `unsupported`, `internal`, any other | Keeps the replacement saved and offers it on the next connection. |
+
+**A failed clear of the installer's record changes nothing on the wire.** The device carries on
+as before, and its next connection sends `expect_owner` again: the relay answers it `ok` at most
+once a day and `rate_limited` otherwise, so a record that cannot be removed costs one `rekey` per
+connection and never a loop. After an `owner_mismatch` whose record cannot be cleared, the device
+carries on as the FRESH identity in the same run: it says `bye` `stop` for the identity it set
+aside, closes `1000`, and its next connection enrols the fresh one and offers `adopt` for the
+named address. A relay does not offer `rekey` on that enrolling connection — the record held no
+board before it — so the account is checked again on a later one (`unowned` while the request to
+join waits).
+
+An answer that does not arrive is honoured whenever it does; meanwhile the replacement stays saved,
+and the next connection proves with it first (§4 `rekey`).
 
 ### `wake`
 
@@ -2674,9 +2786,96 @@ a decision rather than a gap: Apple's sleep is neither of this vocabulary's two 
 Mac's Wi-Fi wake is a sleep-proxy arrangement in which another host answers for the sleeping
 machine rather than the adapter answering a packet, so neither value would be true of it.
 
+**`adapters`** is the wake-adapter inventory, reported by any software device that can classify
+its adapters, `ready` capability or not (ours on Windows, Linux and macOS): one row per adapter the
+machine could be woken through. It is the population `hello.macs` reports, in the same wake order
+and under the same bound of eight, so the first row is the machine's wake target.
+
+```json
+"adapters": [
+  { "mac": "00:00:5E:00:53:10", "wired": true,  "up": true },
+  { "mac": "00:00:5E:00:53:11", "wired": false, "up": true },
+  { "mac": "00:00:5E:00:53:12", "wired": false, "up": true, "virtual": true }
+],
+"adaptersReadAt": 1764806400,
+"wakeOnPattern": ["00:00:5E:00:53:10"]
+```
+
+`mac` is §2's output form, the spelling `hello.macs` carries, so a service joins the two lists byte
+for byte. `wired` means PHYSICALLY wired: never a radio, never a virtual adapter's pretence. `up` is
+whether the adapter's LINK is up at read time, the wake order's first key, so the row says why it
+leads or trails the ones beside it. A row is kept whole or not at all: a service takes an entry
+only with a §2-form `mac` and two genuine booleans.
+
+**`virtual`** is sent ONLY as `true`, on a row the operating system says is not a physical adapter
+a magic packet could reach — a hypervisor's virtual switch or host-only adapter, a tunnel, a
+bridge whose address is no physical card's — and `wired` is `false` beside it. A device MUST NOT
+send it as `false` or `null`; a relay keeps only a boolean `true`, and drops any other value ALONE
+with the row kept. Virtual rows sort behind every physical row, the `hello.macs` order's rule for
+an interface the device cannot vouch for. A physical adapter's own address is never virtual,
+whatever bridge or switch also wears it. A service MUST NOT read the member's absence as proof of
+a physical card: ours still treats a locally administered address, or a hypervisor maker's
+address prefix, as virtual without it.
+
+**`adaptersReadAt`** is unix seconds of the operating-system read the rows came from — not of the
+frame — and it rides every block that carries `adapters` and no block that does not. A device
+re-sends one read for a while (ours trusts a read for fifteen minutes), and a read taken in the
+first second after a resume can miss a NIC still enumerating or a driver still binding. So a
+service that concludes an adapter has GONE needs two distinct reads some time apart, and only this
+clock says whether two reports are two reads. Ours re-reads a minute and three minutes after every
+resume and sends a `report` when the list changed. A relay keeps it only beside a surviving
+inventory, and ours only as an integer within 30 days before and ten minutes after its own clock;
+a bad value drops the member alone, which is exactly a device that predates it.
+
+**`wakeOnPattern`** lists, in wake order and §2's form, the physical adapters among `adapters`'
+population whose driver has "Wake on pattern match" ON. With it on, an adapter wakes the machine
+for ordinary traffic matching patterns the operating system programs into it, so on a busy network
+a machine put to sleep wakes again a minute or two later. It is positive-or-absent and never
+empty: omitted when no adapter has it on, when the setting could not be read, and on any platform
+with no such setting, so absence never means "off everywhere" to a reader that needs the positive
+fact. At most eight entries; a relay normalises each to §2's form and drops one that is then not a
+MAC. Our agent reports it on Windows alone, from the driver's standard `*WakeOnPattern` keyword,
+where only the value `1` counts as on. It is the fact behind `wake_pattern_off` (below), and the
+member a device carrying that verb reports.
+
 There is deliberately no `wake_unprepare`. Preparing a machine to be woken is what an absent
 owner asks for because a wake failed; the reverse is a hand-on-the-machine preference, and a
 remote verb for it would be a way to strand somebody's machine from the internet.
+`wake_pattern_off` is not that verb: it switches off a setting that wakes a machine nobody asked to
+wake, and never one a magic packet needs.
+
+### `wake_pattern_off`
+
+```json
+{ "t": "wake_pattern_off", "req_id": "…" }
+```
+
+Asks the device to switch "Wake on pattern match" off on every physical network adapter of its host
+machine, and to leave the magic-packet setting exactly as it is. Only sent to devices advertising
+`ready` — the same fixer as `wake_prepare`, changing the same adapters' power-management settings —
+and answered `wake_pattern_off_result` (§4) **after** the work.
+
+A magic packet needs only the magic-packet setting, so turning pattern-match wake off costs the
+wake path nothing and stops the machine waking on traffic nobody meant as a wake.
+
+**It takes no parameters**, `wake_prepare`'s reasoning: which adapters and which driver settings
+are the device's to decide, and a relay that could name them could be made to switch off the
+setting a magic packet needs. The population is every adapter the device calls physical, with a
+link or without one — a card with an empty socket wakes the machine on a pattern match the moment
+it has a link again — which is wider than `wakeOnPattern`'s. An adapter whose driver exposes no
+such setting is passed over, because writing a setting the driver never declared configures
+nothing.
+
+`wake_prepare`'s posture applies: a device MUST NOT restart an adapter to make the change bite
+(its relay connection runs over one), answers a concurrent `wake_prepare` or `wake_pattern_off`
+with `busy` because both write the same drivers' settings, and answers a frame with no `req_id`
+with nothing at all. A device on a platform with no such setting answers `unsupported`; ours
+implements the verb on Windows alone.
+
+`ready` was advertised before this verb existed, so the capability alone does not say a device
+can answer it, and §2's silent ignore would leave the caller waiting out its timeout. Our service
+sends it only to a device that has reported a non-empty `wakeOnPattern`, which only a device
+carrying the verb reports.
 
 ### `ssh_setup`
 
@@ -3385,16 +3584,32 @@ is answered `not_trusted`, and trust stays theirs to grant.
 ### `session_stop`
 
 ```json
-{ "t": "session_stop", "req_id": "…" }
+{ "t": "session_stop", "req_id": "…", "keep_hold": true }
 ```
 
 Kills the running session's process **tree** — not one PID; the spawn is a shell running a shim
 running a server, and killing the root alone would orphan the part that matters — releases the
-keep-awake hold, clears the recorded state, and answers `session_result` with `running: false`.
+keep-awake hold (unless `keep_hold`, below), clears the recorded state, and answers
+`session_result` with `running: false`.
 **Idempotent**: stopping with nothing running kills nothing, releases nothing (a hold standing
 at that point is `hold_awake`'s, staked by somebody who never mentioned a session), and is
-answered as a success — the caller asked for a machine with no session, and has one. It takes
-no parameters; there is exactly one session to stop, or none.
+answered as a success — the caller asked for a machine with no session, and has one. Nothing
+names the session; there is exactly one to stop, or none.
+
+`keep_hold` is optional. `true` tells the device to leave its keep-awake deadline STANDING through
+the stop instead of releasing it. A service may keep holds for several requesters at once — a
+person's own keep-awake, a schedule, the session — and the deadline the device holds may be
+serving one of the others rather than the session. Released here, it would leave the machine
+unheld until the service re-held it. With `keep_hold` the deadline is left to the service, which
+re-holds the device to the holds that remain (`hold_awake`, replacing the session's deadline with
+the latest remaining one) or releases it when none remains (`release_awake`). Absent, or anything
+but `true`, is the stop as above: the hold is released. The stop with nothing running is
+unchanged either way and releases nothing.
+
+Our relay sends `keep_hold: true` on every stop, and after a successful stop of a session it knew
+of it always follows with that re-hold or release, so a device that predates the field — and
+cleared its whole deadline — ends where one that kept it does. A re-hold the device refuses is
+followed by a release. The reply does not say which the device did, so the relay acts for both.
 
 A device that receives either frame with no `req_id` answers **nothing at all** — the `wake`
 rule, the same silence.
@@ -3644,7 +3859,8 @@ is the less important direction.
 
 Returned in `err` on `wake_result`, `power_result`, `rdp_enable_result`, `awake_result`,
 `session_result`, `probe_result`, `scan_result`, `folders_result`, `plug_scan_result`,
-`plug_result`, `plug_status_result`, `hello_ack`, `adopt_ack`, `ota_reject` and `ota_result`.
+`plug_result`, `plug_status_result`, `wake_pattern_off_result`, `hello_ack`, `adopt_ack`,
+`rekey_ack`, `ota_reject` and `ota_result`.
 
 | Code | Meaning |
 |---|---|
@@ -3743,6 +3959,26 @@ token path:
 None of them invites a retry: the device's recovery is a person minting or fixing something at
 the service, and a device MUST treat all three exactly as it treats any other `adopt_ack`
 refusal.
+
+One more adoption code rides both paths, address and token:
+
+| Code | Meaning |
+|---|---|
+| `not_adoptable` | The device is an agent another account owns (or an owned device that never declared a board), and the frame would move it to a different account. An agent never changes account by its own frame (§5 `adopt_ack`). The device keeps serving the account that owns it |
+
+Token-rotation codes, on `rekey_ack` only, from a relay that offers `rekey` (§5 `hello_ack`).
+§5 `rekey_ack` gives the order a relay decides them in and what a device does with each:
+
+| Code | Meaning |
+|---|---|
+| `unsupported` | The device is not an agent, by the board its record held before this connection or the one this connection is held to. Nothing was swapped |
+| `stale` | The relay's record no longer holds the token this connection proved, or the device is revoked. The relay closes `1008` after the answer: the connection's credential is no longer the device's |
+| `owner_mismatch` | `expect_owner` names an account the device is not on — another account holds it, or none does and no request to join that address is waiting. Names no owner. Nothing was swapped |
+| `unowned` | The device is on no account, and its own request to join exactly the `expect_owner` address is waiting because that address has no account yet. Nothing was swapped |
+| `rate_limited` | The device's token was replaced within the last 86 400 seconds: one rotation per device per day. Nothing was swapped, and the relay holds the current token |
+
+`bad_frame` and `internal` keep their meanings above; `bad_frame` also answers a second `rekey` on
+one connection. None of these codes changes the relay's record.
 
 Plug-specific codes, on `plug_result` and `plug_status_result` only:
 
@@ -4099,6 +4335,12 @@ that does not know what an account is. Any relay that DOES implement `enrol` MUS
 four rows of §3.4 — the refusal without the replacement is a lockout, and the replacement
 without the refusal is a takeover.
 
+**`rekey` is optional too.** A relay that never carries `rekey` in `hello_ack` is never sent one.
+Any relay that DOES offer it MUST swap only while its record still holds the token the connection
+proved (§5 `rekey_ack`), and MUST NOT offer it to a dongle: the compare is what stops a copy of an
+old token rotating a device away from the machine it belongs to, and the board rule is what stops
+a `hello` naming an agent's board from reaching a dongle's token.
+
 [`relay-reference/test/fake-device.js`](relay-reference/test/fake-device.js) speaks this
 protocol and is the fastest way to test a relay implementation with no hardware.
 
@@ -4108,6 +4350,7 @@ protocol and is the fastest way to test a relay implementation with no hardware.
 
 | Version | Date | Change |
 |---|---|---|
+| 2 | 2026-12-04 | **An agent replaces its own token, an agent cannot be moved off its account by its own frame, a session stop can leave the hold standing, and a machine says what keeps waking it.** Agent 0.36.3 and the relay beside it. One new frame pair, `rekey` -> `rekey_ack`, offered by one new `hello_ack` member, `rekey: 1`, to agents alone: a token that was a readable file on a computer is replaced over the connection the current token authenticated, saved before it is sent, swapped by the relay only while its record still holds the token that connection proved (`stale` and close `1008` otherwise), answered `ok` again for a replay whose answer was lost, once per connection (a second is `bad_frame`) and once per device per 86 400 seconds (`rate_limited`). The optional `expect_owner` makes the swap conditional on the account an installer named, decided before the daily limit and identically on the fresh and replay branches: the same account swaps, another account or none is `owner_mismatch`, and a device on no account whose own request to join exactly that address is waiting is `unowned`. While a replacement is unanswered a device proves with it first and with the current token second. One new verb on `ready`, `wake_pattern_off` -> `wake_pattern_off_result`, switching "Wake on pattern match" off on every physical adapter and leaving the magic-packet setting alone, with no parameters; three additive `connect` members, `adaptersReadAt` (the operating-system read the `adapters` rows came from), `wakeOnPattern` (the adapters with that setting on, positive-or-absent) and `lastWake` (Windows' resume record, `{at, source}`, whose window's floor is the observed suspend); and `virtual: true` on an `adapters` row that is no physical card, never sent as `false`. `adapters` itself is written down for the first time. `session_stop` gains `keep_hold`: `true` leaves the device's keep-awake deadline standing through the stop, for a service that keeps several requesters' holds and re-holds or releases the device itself. `adopt_ack` gains `not_adoptable`: an `adopt`, by address or token, that would move an agent another account owns is refused, and a relay answers one `adopt` per connection. `hello.board` is written down: its kind (agent or dongle) is kept once a record declares one, and an empty string is absent. A device leaves `lastWake`, then `wakeOnPattern`, out of a frame that would pass §1's 2048 bytes. Additive under §10: `v` stays 2, and a relay or device that predates any of it reads exactly as it always did. |
 | 2 | 2026-09-17 | **The machine says which of its remote-desktop hosts is ready to take a connection, so a hand-off can wait for the one it is handing over to.** No new frame and no new capability: one additive `connect` member, `hosts`, a map from a closed set of host words to `{ service, ready?, since? }` — and one word, `sunshine`, joins `remoteTools` and `activeSessionKind`. It is `crdHost` asked of every host, because the gap `crdHost` closes is not Chrome Remote Desktop's alone: a machine that has just come up is connected, and its device has said so, SECONDS BEFORE Windows' own Remote Desktop server has bound its port or a streaming host has started listening, and a hand-off that fires on the connection alone opens a client that is refused on a machine working perfectly. The keys are `rdp` (Windows' own server, which is never an installed tool and so never appears in `remoteTools`) plus the `remoteTools` vocabulary; `service` is `crdHost`'s closed three with its meanings unchanged, `absent` still the positive finding that nothing is installed. `ready` is whether the host can take a connection NOW — a listener bound on the port it serves, or the sign-in for Chrome Remote Desktop — and it is OPTIONAL, which is the member's one subtle rule: four of the words (`anydesk`, `parsec`, `rustdesk`, `teamviewer`) reach their makers' rendezvous services, so whether one of them is reachable is the VENDOR's fact and nothing the device can read locally answers it, and those send `service` alone. A service MUST NOT render a missing `ready` as a negative and SHOULD NOT wait on a host whose readiness is unknown, because that wait has nothing that could end it. `since` dates the reading that first saw `ready` turn true, `crdHost.since`'s rule exactly, and is what lets a service refuse a reading that dates itself before the press it is answering. Each entry is kept whole or dropped alone, so a malformed entry costs only its own host. `crdHost` KEEPS RIDING and is deprecated by nothing: the map's `chrome-remote-desktop` entry mirrors it with `ready` = `signedIn` and the same `since`, the two MUST NOT disagree, and every service written before this member goes on reading the older one. The freshness and cadence rules are `crdHost`'s, extended: socket evidence is judged against the last resume with its bounded grace (a listener needs no such rule — a port is bound at the moment it is read or it is not), the map is re-read and re-reported after a resume on the first frame that can carry it, a service MUST NOT treat a value held across a sleep as current, the fast five-second poll runs while ANY word is `running` with `ready` false inside the ten-minute window, and a `report` goes on every change of any word's `service` or `ready`. Additive under §10: `v` stays 2, and a service that never expected the member reads its absence exactly as it always did. |
 | 2 | 2026-09-17 | **The editor is a client a launch can open, and the machine says when one is holding it awake.** No new frame and no new capability: one word joins `sshClients` and `ssh_launch`'s client list, one word joins `activeSessionProgram`, and `ssh_launch` gains one optional field. `vscode` is Visual Studio Code opened on the target through its own remote-SSH extension, and a device lists it only where BOTH the editor and that extension are present — the editor alone opens a local window and connects to nothing, which is a button that could only disappoint. It is the one client in the list a service cannot fall back from: the other four each have a command line a person can be handed instead, and this one's whole mechanism is an argument inside the program, so a service that does not see the word leaves the choice out rather than offering it disabled. The optional `folder` is an absolute path on the TARGET, at most 512 bytes, free of control characters, sent beside this client and refused beside every other — absoluteness is the whole rule and carries two things at once: a relative path resolves against whatever directory the remote server started in, and a leading `-` is what a client reads as a flag. Backslashes and spaces are admitted where `user` and `host` refuse them, because `C:\Users\John Smith` is an ordinary Windows home and the argv is an array with no shell in it. On the other side of the link the same session arrives as `activeSessionKind: "ssh-transfer"` with `activeSessionProgram: "vscode"` — the remote server runs on an exec channel with no terminal, which is what that kind means here — and a service MUST spell it as the product and MUST NOT call it a file transfer, which is not what the person is looking at. The hold is that kind's own and is unchanged: held while active, asleep ten minutes after the last activity, an idle editor window included. Additive under §10: `v` stays 2, and a service that predates either word drops it and keeps what it already rendered. |
 | 2 | 2026-09-12 | **A socket that predates the wake is not evidence that the host has signed in, and a resume must say the fact again.** No new frame, no new member and no new capability: two rules join `connect.crdHost` in §4, both of them about what a machine may claim in the minute after it wakes. An operating system does not tear its sockets down when it suspends, so a device that reads its socket tables at a resume still sees the signalling channel the host held BEFORE the sleep — and a device that counts it answers `signedIn: true` the instant the machine wakes, which unblocks a hand-off to a web client that lists the machine offline until somebody reloads: the very failure this member was added to prevent. So the evidence is now a socket opened SINCE THE LAST RESUME, with a bounded grace (ours sixty seconds) after which a surviving socket counts again, so a nap shorter than the channel's idle timeout does not report a signed-in host as signed out; a device that has only just started has no such instant and MUST NOT invent one, because a restart is not a wake and a device that treated it as one would report a host signed in hours ago as signed out for the length of its grace. How a device tells one socket from another is its own business; ours reads the creation timestamp where the platform records one and the socket's kernel identity where it does not. The second rule is the one a service depends on: since an absent member means "keep what you hold", a machine that wakes changed is described by its pre-sleep reading until something replaces it, so a device MUST re-read and re-report `crdHost` after a resume on its first readable reading — whatever it says, agreement included — on the first frame that can carry it, and a service MUST NOT treat a value it held across a sleep as current. The same rule reaches `wakeSource`, which is read once per wake and has no cadence to heal it: a device SHOULD let the first frame after a resume wait for that reading rather than send the block without the member, since an omitted `wakeSource` leaves a service holding the previous wake's answer until its next sample. Additive under §10: `v` stays 2, nothing on the wire changes shape, and a service that never expected the member reads its absence exactly as it always did. |
