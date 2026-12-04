@@ -321,6 +321,19 @@ authenticate anything with it, or treat two devices reporting the same hostname 
 Stored-not-acted like `macs` above. An empty string is not a name and MUST be treated as the
 field being absent.
 
+`board` names what the device is: our firmware sends `pico_w` or `pico2_w`, and our agent
+`agent-windows`, `agent-linux` or `agent-darwin`. A relay stores at most 32 characters of it. One
+thing is read from it beyond display, its KIND: a value beginning `agent-` is a software device,
+and anything else is a dongle. Two rules in this document turn on the kind. An `adopt` that would
+move an agent to another account is refused (§5 `adopt_ack`), and only an agent is offered `rekey`
+(§5 `hello_ack`). So **a relay keeps a device's kind once its record has declared one**: a later
+`hello` naming a board of the OTHER kind leaves the record's board as it was, for every reader of
+it, because whoever holds a device's token chooses what its `hello` says, and a `hello` must not
+be able to switch either rule off. Within one kind the hello's value stands (a dongle reflashed
+for a newer board). **An empty string is not a board and MUST be treated as the field being
+absent (null)**: stored, it would read as a record that never declared a kind, and the next
+`hello` could then choose one.
+
 `slot` is optional and only meaningful on a device that advertises `ota`: it says which of two
 firmware slots the running image occupies, `0` or `1`. An image is linked at the address of the
 slot it lives in, so a relay offering an update has to pick the variant built for the *other*
@@ -373,7 +386,7 @@ Defined capabilities, each naming the relay→device command it gates:
 | `rdp` | `rdp_enable` |
 | `awake` | `hold_awake`, `release_awake` |
 | `session` | `session_start`, `session_stop`, and the advisory `workspaces` push |
-| `ready` | `wake_prepare` |
+| `ready` | `wake_prepare`, `wake_pattern_off` |
 | `sshready` | `ssh_setup`, `ssh_toggle` |
 | `sshpassword` | `ssh_password_signin` |
 | `sshmint` | `ssh_key_mint`, `ssh_keys_list`, `ssh_key_revoke`, `ssh_alias` |
@@ -431,7 +444,9 @@ coding session with nothing behind the promise.
 that quietly defeat a magic packet, in the host's own spelling (`wake_prepare`, §5, names them
 per platform: on Windows Fast Startup and the adapter's magic-packet switch and wake arming;
 on Linux the adapter's wake-on-LAN flag, the device's wakeup switch and the NetworkManager
-profile; on macOS Wake for network access) — and gates the one command that does it. It is
+profile; on macOS Wake for network access) — and gates the command that does it, and
+`wake_pattern_off`, the same fixer switching off the adapter setting that wakes a machine on
+ordinary traffic (§5). It is
 gated like `power`: same order of privilege, and the machinery has to exist in the build — our
 agent carries it on Windows, Linux and macOS from 0.18.0 and on nothing else — and §4's rule
 keeps the frame off every socket whose device could only refuse it. The wake-readiness FACTS
@@ -615,6 +630,14 @@ The device repeats it once per connection until acknowledged, and MUST stop and 
 address once it is. Retrying is deliberate: the first connection after setup is also the one
 most likely to be interrupted by a Wi-Fi network still settling.
 
+**A relay answers one `adopt` per connection.** A device offers it at most once per connection
+and never retries a refusal on the same one (§5 `adopt_ack`), so a relay MAY drop every `adopt`
+after the first on a connection unanswered. Ours does, because each one costs it account lookups
+and a refused one costs a record. A device that offers a second address on the same connection
+gets no answer to it. Our agent can: it offers the account its installer named after a
+`rekey_ack` of `unowned` (§5). When that connection already carried an `adopt`, the second one
+is the frame dropped, and the address the agent saved goes out first on its next connection.
+
 Two optional fields extend the frame for services that hand out **enrolment tokens** — a
 reusable credential an installer flag carries, so a fleet of software emitters can bind to one
 account with nobody typing an address into each machine:
@@ -642,6 +665,54 @@ and nothing more — sees an `adopt` frame it already understands, ignores what 
 answers exactly as it always did. A device offering a token to such a relay simply never
 becomes adopted by it, which is the same correct outcome §12 records for `enrol` and `adopt`
 as a whole.
+
+### `rekey` — optional, agents only
+
+```json
+{ "t": "rekey", "id": "5e1c0a9b7d3f2468",
+  "token": "c3d4…64 lower-case hex characters…9e", "expect_owner": "user@example.com" }
+```
+
+Replaces the device's token with `token`, over a connection the CURRENT token authenticated, and
+answered `rekey_ack` (§5). Sent only after the handshake, and only to a relay whose `hello_ack`
+carried `rekey` (§5); a relay offers that to software devices alone, so a dongle never sends this
+frame.
+
+It exists because an agent's token is a file on a computer, not flash behind a button. A copy of
+that file taken while other accounts on the machine could read it authenticates as the machine
+for as long as it holds the token. Replacing the token is how a device makes such a copy
+worthless. Our agent does it on Windows from agent 0.36.3: when it has never replaced its token,
+and on every connection while a replacement is saved and unanswered, or while the account its
+installer named stands (`expect_owner`, below).
+
+This is the second frame in this protocol that carries a token, and it is fenced differently from
+`enrol` (§3.1). It travels only over a connection whose proof has verified, so the relay it
+reaches already holds the device's current token and learns nothing it could not already
+impersonate the device with.
+
+| Field | Meaning |
+|---|---|
+| `token` | The replacement, in §2's form: 64 lower-case hex characters, from a real CSPRNG. |
+| `id` | The first 16 hex characters of the SHA-256 of `token`'s TEXT (the 64-character string, not the raw bytes). The relay recomputes it, so a frame whose `id` and `token` disagree is refused; the answer names the swap it belongs to without naming the token. |
+| `expect_owner` | Optional, at most 128 characters: the account the device's installer says it belongs to. Present, it makes the swap conditional on the device's account (§5 `rekey_ack`). It is untrusted text and identifies nothing by itself. |
+
+**The device saves the replacement before it sends the frame.** Nothing is offered that is not
+already on disk, so there is no moment at which the relay holds a token the device could lose.
+An answer can still be lost with the connection, leaving the device unable to tell which token
+the relay holds. So while a replacement is saved and unanswered, a device proves with the
+REPLACEMENT first. When a relay refuses that proof (`hello_ack` `err: "auth"`, the connection not
+closed `4002`), the device reads it as the relay holding the current token, and reconnects at once
+proving with that one. Any other refusal says nothing about which token the relay holds, and the
+same proof is made again after the ordinary backoff. If the
+current token is refused too, the device tries the replacement again after its ordinary backoff
+(§8), so a relay that refuses both is asked at the backoff's pace. A relay therefore sees, after a
+lost `rekey_ack`, one proof failure followed at once by a good proof from the same device. That
+is the expected shape of a swap that did not land, not an attack. A device that reconnects with
+the old token offers the SAME replacement again, with the same `id`, which is why a relay answers
+a replay (§5 `rekey_ack`).
+
+**One `rekey` per connection.** A device sends at most one; a relay answers any later `rekey` on
+the same connection `bad_frame` without reading it.
 
 ### `wake_result`
 
@@ -803,6 +874,30 @@ ceiling.
 A second `wake_prepare` while one runs is answered `busy` rather than queued (`rdp_enable`'s
 grounds), and a frame with no `req_id` is answered nothing at all — the same silence as every
 acting command here.
+
+### `wake_pattern_off_result`
+
+```json
+{ "t": "wake_pattern_off_result", "req_id": "…", "ok": true,
+  "note": "Wake on pattern match is off for the adapter's next start; it takes effect after the adapter restarts or the next boot" }
+```
+
+Answers `wake_pattern_off` (§5), **after** the work, `wake_prepare_result`'s rule: switching a
+driver setting off destroys nothing, so `ok: true` means no physical adapter is left with Wake on
+pattern match on. An adapter that already had it off counts, so a machine with nothing to switch
+answers `ok` with no `note`.
+
+On success `note` says when the change takes effect: a driver reads the setting when it starts,
+and the device never restarts an adapter itself (§5 `wake_prepare`), so the setting holds from
+the adapter's next restart or the machine's next boot. `ok: false` carries `err` — `unsupported`
+(the platform has no such setting the device can switch), `no_privilege`, `busy` or `internal` —
+and `note` carries the failing adapter's own sentence. The adapters that could be switched still
+were: one adapter's refusal does not stop the others. `note` is untrusted like every string in
+§4; a relay keeps one line of it (ours, 160 characters).
+
+After any attempt the device sends a `report` (§4) whose connect facts were read afresh, so
+`wakeOnPattern` says what the attempt left: an adapter that was switched leaves the list, and one
+that refused stays on it.
 
 ### `ssh_setup_result`
 
@@ -1547,6 +1642,43 @@ sends the packet several times over a dozen seconds, and a machine coming out of
 off a plug's power-on takes its whole boot to reach the point where its OS records the source.
 Every other kind stamps nothing and is still stored and shown, because "a hand woke it" is the
 finding a person most needs after a wake they believed they had sent.
+
+**`lastWake`** (object, agent 0.36.3, Windows) is Windows' own record of the most recent RESUME:
+the Power-Troubleshooter's resume event, read after each resume.
+
+```json
+"lastWake": { "at": 1764806400, "source": "Intel(R) Ethernet Connection (7) I219-V" }
+```
+
+It answers a different question from `wakeSource`. `wakeSource` asks whether a packet proved the
+wake path. `lastWake` says WHEN the machine last came up and what Windows blames, which is the
+evidence a service needs about a machine that will not stay asleep. `at` is unix seconds of the
+wake, from the record's own wake time (the record's creation time when that is missing). `source`
+is Windows' wording for the cause: a device's friendly name, or, for a timer wake, the program that
+set the timer. It is at most 128 bytes, and it is `unknown` when the record names no cause. Both
+members always travel together; a record nothing dates is not sent.
+
+**A record counts for a resume only inside a window around it.** The ceiling is five minutes after
+the observed resume, because an event log is writable by more than the kernel. The floor is five
+minutes before it, OR the moment the device saw the machine go to sleep before that resume,
+whichever is LATER. The observed suspend is the floor because it is the exact line between this
+wake and the previous one: a machine put back to sleep a minute after it woke has a previous wake
+well inside the five minutes, and only the sleep tells the two records apart. A suspend the device
+did not see, or one stamped after the resume, leaves the five minutes alone.
+
+The kernel writes the record some seconds after the resume, so the device's first read may find
+only the previous wake's record. That one is not sent. The device reads again (ours a minute and
+three minutes after the resume, with the adapter re-read below) and sends a `report` when it finds
+the new one. A held record older than a newer resume's floor is dropped. So absence means "no
+record for a resume this device saw", never "no wake". A relay keeps it only whole: ours takes
+`at` only as an integer within 30 days before and ten minutes after its own clock, and `source`
+only as a non-empty string with no control character, cut to 128. A bad value drops `lastWake`
+alone.
+
+`lastWake` and `wakeOnPattern` (§5 `wake_prepare`) are the members a device leaves out FIRST when a
+frame carrying the connect block would pass §1's 2048 bytes. Ours drops `lastWake`, then
+`wakeOnPattern`, and sends the rest, because an over-limit frame is not sent at all and a status
+without them beats no status. That is safe because their absence already reads as "not known".
 
 **`crdHost`** (object, the agent build after 0.31.0) answers the one question a service has to
 ask before it hands somebody over to Chrome Remote Desktop's web client: is that tool's host
